@@ -33,6 +33,9 @@ const TRAY_FALLBACK_ATTEMPTS: u32 = 10;
 struct App {
     hwnd: HWND,
     field: HWND,
+    device_field: HWND,
+    targets: Vec<audio::Target>,
+    target: audio::Target,
     status: HWND,
     path: PathBuf,
     shortcut: Shortcut,
@@ -54,6 +57,9 @@ impl Default for App {
         Self {
             hwnd: HWND::default(),
             field: HWND::default(),
+            device_field: HWND::default(),
+            targets: Vec::new(),
+            target: audio::Target::Default,
             status: HWND::default(),
             path: PathBuf::new(),
             shortcut: Shortcut::default(),
@@ -82,29 +88,49 @@ fn config_path() -> std::result::Result<PathBuf, String> {
     Ok(PathBuf::from(base).join("MicKey").join("shortcut.txt"))
 }
 
-fn load(path: &std::path::Path) -> std::result::Result<Option<Shortcut>, String> {
+fn load(path: &std::path::Path) -> std::result::Result<Option<(Shortcut, audio::Target)>, String> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("Cannot read settings: {e}")),
     };
-    let values: Vec<_> = text.split_whitespace().collect();
+    let mut lines = text.lines();
+    let values: Vec<_> = lines.next().unwrap_or("").split_whitespace().collect();
+    let target = match lines.next() {
+        None | Some("default") => audio::Target::Default,
+        Some("all") => audio::Target::All,
+        Some(value) if value.starts_with("device:") && value.len() > 7 => {
+            audio::Target::Device(value[7..].into())
+        }
+        _ => return Err("Invalid microphone selection".into()),
+    };
+    if lines.any(|line| !line.trim().is_empty()) {
+        return Err("Invalid settings".into());
+    }
     if values.len() == 2 {
         if let (Ok(key), Ok(mods)) = (values[0].parse(), values[1].parse()) {
             let s = Shortcut { key, mods };
             if s.valid() {
-                return Ok(Some(s));
+                return Ok(Some((s, target)));
             }
         }
     }
     Err("Settings are invalid. Please choose a shortcut and save again.".into())
 }
 
-fn save(path: &std::path::Path, shortcut: Shortcut) -> std::io::Result<()> {
+fn save(path: &std::path::Path, shortcut: Shortcut, target: &audio::Target) -> std::io::Result<()> {
     std::fs::create_dir_all(path.parent().unwrap())?;
     // Write a temporary file, then replace atomically using the Windows API.
     let temp = path.with_extension("tmp");
-    std::fs::write(&temp, format!("{} {}\n", shortcut.key, shortcut.mods))?;
+    let selection = match target {
+        audio::Target::Default => "default".into(),
+        audio::Target::All => "all".into(),
+        audio::Target::Device(id) => format!("device:{id}"),
+    };
+    std::fs::write(
+        &temp,
+        format!("{} {}\n{}\n", shortcut.key, shortcut.mods, selection),
+    )?;
     unsafe {
         use windows::Win32::Storage::FileSystem::*;
         MoveFileExW(
@@ -192,8 +218,67 @@ fn update_field() {
     set_text(field, &shortcut_name(pending));
 }
 
+fn current_target() -> audio::Target {
+    APP.with(|a| a.borrow().target.clone())
+}
+fn selected_target() -> audio::Target {
+    let hwnd = APP.with(|a| a.borrow().device_field);
+    let index = unsafe { SendMessageW(hwnd, CB_GETCURSEL, None, None).0 };
+    APP.with(|a| {
+        let a = a.borrow();
+        a.targets
+            .get(index as usize)
+            .cloned()
+            .unwrap_or_else(|| a.target.clone())
+    })
+}
+fn rebind_audio() {
+    MONITOR.with(|m| {
+        if let Some(m) = m.borrow_mut().as_mut() {
+            let _ = m.rebind(&current_target());
+        }
+    });
+}
+fn refresh_devices(preserve: bool) {
+    let selection = if preserve {
+        selected_target()
+    } else {
+        current_target()
+    };
+    let hwnd = APP.with(|a| a.borrow().device_field);
+    let mut choices = vec![
+        (audio::Target::Default, "ไมค์เริ่มต้นของ Windows".to_string()),
+        (audio::Target::All, "ทุกไมโครโฟน (ที่เชื่อมต่ออยู่)".to_string()),
+    ];
+    if let Ok(devices) = audio::devices() {
+        for device in devices {
+            choices.push((audio::Target::Device(device.id), device.name));
+        }
+    }
+    if !choices.iter().any(|(target, _)| *target == selection) {
+        choices.push((selection.clone(), "ไมค์ที่เลือกไว้ — ไม่พบอุปกรณ์".into()));
+    }
+    unsafe {
+        SendMessageW(hwnd, CB_RESETCONTENT, None, None);
+        for (_, name) in &choices {
+            SendMessageW(
+                hwnd,
+                CB_ADDSTRING,
+                None,
+                Some(LPARAM(wide(name).as_ptr() as isize)),
+            );
+        }
+        let index = choices
+            .iter()
+            .position(|(t, _)| *t == selection)
+            .unwrap_or(0);
+        SendMessageW(hwnd, CB_SETCURSEL, Some(WPARAM(index)), None);
+    }
+    APP.with(|a| a.borrow_mut().targets = choices.into_iter().map(|(t, _)| t).collect());
+}
+
 fn update_status() {
-    let mute = audio::muted();
+    let mute = audio::muted(&current_target());
     let state = icons::State::from_mute(mute.as_ref().ok().copied());
     let (hwnd, root) = APP.with(|a| {
         let mut a = a.borrow_mut();
@@ -201,8 +286,8 @@ fn update_status() {
         (a.status, a.hwnd)
     });
     let text = match mute {
-        Ok(true) => "สถานะไมค์เริ่มต้น: ปิดเสียง (Muted)".to_string(),
-        Ok(false) => "สถานะไมค์เริ่มต้น: เปิดเสียง (On)".to_string(),
+        Ok(true) => "สถานะไมค์ที่เลือก: ปิดเสียง (Muted)".to_string(),
+        Ok(false) => "สถานะไมค์ที่เลือก: มีไมค์เปิดเสียง (On)".to_string(),
         Err(e) => format!("อ่านสถานะไมค์ไม่ได้: {e}"),
     };
     set_text(hwnd, &text);
@@ -270,6 +355,7 @@ fn show_settings() {
         a.keys.cancel();
         a.hwnd
     });
+    refresh_devices(false);
     update_field();
     update_status();
     unsafe {
@@ -322,7 +408,7 @@ fn ensure_tray() -> bool {
 }
 
 fn toggle() {
-    match audio::toggle() {
+    match audio::toggle(&current_target()) {
         Ok(muted) => {
             update_status();
             let mut data = tray_data();
@@ -341,7 +427,7 @@ fn toggle() {
             }
         }
         Err(e) => message(
-            &format!("ปิด/เปิดไมค์ไม่สำเร็จ\nเลือกไมค์เริ่มต้นใน Windows > Settings > System > Sound\n\n{e}"),
+            &format!("ปิด/เปิดไมค์ไม่สำเร็จ\nตรวจสอบไมค์ที่เลือกในการตั้งค่า MicKey\n\n{e}"),
             true,
         ),
     }
@@ -425,7 +511,7 @@ fn popup(hwnd: HWND) {
         let Ok(menu) = CreatePopupMenu() else {
             return;
         };
-        let status = match audio::muted() {
+        let status = match audio::muted(&current_target()) {
             Ok(true) => "เปิดไมค์ (ขณะนี้ปิดเสียง)",
             Ok(false) => "ปิดไมค์ (ขณะนี้เปิดเสียง)",
             Err(_) => "สลับปิด/เปิดไมค์",
@@ -488,10 +574,17 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
                     });
                     if recording {
                         message("กรุณากดปุ่มที่ต้องการก่อน หรือกดยกเลิก", false);
-                    } else if let Err(e) = save(&path, pending) {
+                    } else if let Err(e) = save(&path, pending, &selected_target()) {
                         message(&format!("บันทึกไม่ได้: {e}"), true);
                     } else {
-                        APP.with(|a| a.borrow_mut().shortcut = pending);
+                        let target = selected_target();
+                        APP.with(|a| {
+                            let mut a = a.borrow_mut();
+                            a.shortcut = pending;
+                            a.target = target;
+                        });
+                        rebind_audio();
+                        update_status();
                         unsafe {
                             let _ = Shell_NotifyIconW(NIM_MODIFY, &tray_data());
                         }
@@ -516,9 +609,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             LRESULT(0)
         }
         audio::DEVICE_CHANGED => {
+            refresh_devices(true);
             MONITOR.with(|monitor| {
                 if let Some(monitor) = monitor.borrow_mut().as_mut() {
-                    let _ = monitor.rebind();
+                    let _ = monitor.rebind(&current_target());
                 }
             });
             update_status();
@@ -717,7 +811,7 @@ fn run(smoke: bool, require_tray: bool) -> Result<()> {
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             570,
-            350,
+            430,
             None,
             None,
             Some(instance.into()),
@@ -749,12 +843,28 @@ fn run(smoke: bool, require_tray: bool) -> Result<()> {
             (22, 99, 510, 44),
             0,
         )?;
+        child(
+            hwnd,
+            w!("STATIC"),
+            "ไมโครโฟนที่ปุ่มลัดควบคุม",
+            WINDOW_STYLE(0),
+            (22, 150, 510, 22),
+            0,
+        )?;
+        let device_field = child(
+            hwnd,
+            w!("COMBOBOX"),
+            "",
+            WS_TABSTOP | WS_VSCROLL | WINDOW_STYLE(CBS_DROPDOWNLIST as u32),
+            (22, 176, 506, 210),
+            104,
+        )?;
         let status = child(
             hwnd,
             w!("STATIC"),
             "",
             WINDOW_STYLE(0),
-            (22, 157, 510, 42),
+            (22, 225, 510, 42),
             0,
         )?;
         child(
@@ -762,7 +872,7 @@ fn run(smoke: bool, require_tray: bool) -> Result<()> {
             w!("BUTTON"),
             "ออกจากโปรแกรม",
             WS_TABSTOP,
-            (22, 212, 174, 34),
+            (22, 285, 174, 34),
             QUIT,
         )?;
         child(
@@ -770,7 +880,7 @@ fn run(smoke: bool, require_tray: bool) -> Result<()> {
             w!("BUTTON"),
             "บันทึกและซ่อน",
             WS_TABSTOP,
-            (220, 212, 160, 34),
+            (220, 285, 160, 34),
             SAVE,
         )?;
         child(
@@ -778,7 +888,7 @@ fn run(smoke: bool, require_tray: bool) -> Result<()> {
             w!("BUTTON"),
             "ซ่อนหน้าต่าง",
             WS_TABSTOP,
-            (392, 212, 136, 34),
+            (392, 285, 136, 34),
             CANCEL,
         )?;
         child(
@@ -786,7 +896,7 @@ fn run(smoke: bool, require_tray: bool) -> Result<()> {
             w!("BUTTON"),
             "ตรวจสอบอัปเดต…",
             WS_TABSTOP,
-            (22, 256, 174, 30),
+            (22, 329, 174, 30),
             CHECK_UPDATES,
         )?;
         child(
@@ -794,12 +904,13 @@ fn run(smoke: bool, require_tray: bool) -> Result<()> {
             w!("STATIC"),
             &format!("MicKey {}", updates::VERSION),
             WINDOW_STYLE(0),
-            (220, 264, 308, 22),
+            (220, 337, 308, 22),
             0,
         )?;
         APP.with(|a| {
             let mut a = a.borrow_mut();
             a.field = field;
+            a.device_field = device_field;
             a.status = status;
         });
         let icons = icons::Icons::new()?;
@@ -808,9 +919,30 @@ fn run(smoke: bool, require_tray: bool) -> Result<()> {
             *monitor.borrow_mut() = Some(audio::Monitor::new(hwnd)?);
             Ok(())
         })?;
+        refresh_devices(false);
+        rebind_audio();
         update_status();
         if smoke {
             eprintln!("Status icons and Core Audio event monitor initialized");
+            let original = current_target();
+            SendMessageW(device_field, CB_SETCURSEL, Some(WPARAM(1)), None);
+            assert_eq!(selected_target(), audio::Target::All);
+            refresh_devices(true);
+            assert_eq!(selected_target(), audio::Target::All);
+            assert_eq!(current_target(), original);
+            refresh_devices(false);
+            assert_eq!(selected_target(), original);
+            let devices = audio::devices()?;
+            for device in &devices {
+                audio::muted(&audio::Target::Device(device.id.clone()))?;
+            }
+            assert!(
+                audio::muted(&audio::Target::Device("missing-mickey-test-device".into())).is_err()
+            );
+            eprintln!(
+                "Device selection: all/preserve/cancel passed; read {} capture endpoints; missing device rejected",
+                devices.len()
+            );
         }
         if smoke {
             eprintln!("Installing input hooks");
@@ -978,7 +1110,7 @@ fn main() {
             std::process::exit(1);
         }
         if args.iter().any(|s| s == "--status") {
-            let ok = match audio::muted() {
+            let ok = match audio::muted(&audio::Target::Default) {
                 Ok(muted) => {
                     println!("Default input muted: {muted}");
                     true
@@ -1028,10 +1160,11 @@ fn main() {
             }
         };
         let loaded = load(&path);
-        let shortcut = loaded.as_ref().ok().copied().flatten().unwrap_or_default();
+        let (shortcut, target) = loaded.as_ref().ok().cloned().flatten().unwrap_or_default();
         APP.with(|a| {
             let mut a = a.borrow_mut();
             a.path = path;
+            a.target = target;
             a.shortcut = shortcut;
             a.pending = shortcut;
         });
@@ -1069,17 +1202,32 @@ mod config_tests {
             std::env::temp_dir().join(format!("mickey-config-test-{}", std::process::id()));
         let path = folder.join("shortcut.txt");
         let first = Shortcut { key: 0x77, mods: 0 };
-        save(&path, first).unwrap();
-        assert_eq!(load(&path).unwrap(), Some(first));
+        save(&path, first, &audio::Target::All).unwrap();
+        assert_eq!(load(&path).unwrap(), Some((first, audio::Target::All)));
         let second = Shortcut {
             key: 0x4d,
             mods: keys::CTRL | keys::SHIFT,
         };
-        save(&path, second).unwrap();
-        assert_eq!(load(&path).unwrap(), Some(second));
+        save(&path, second, &audio::Target::Device("test-id".into())).unwrap();
+        assert_eq!(
+            load(&path).unwrap(),
+            Some((second, audio::Target::Device("test-id".into())))
+        );
         assert!(!path.with_extension("tmp").exists());
         std::fs::remove_file(&path).unwrap();
         std::fs::remove_dir(&folder).unwrap();
+    }
+    #[test]
+    fn legacy_settings_keep_default_microphone() {
+        let path = std::env::temp_dir().join(format!("mickey-legacy-{}.txt", std::process::id()));
+        std::fs::write(&path, "17 0\n").unwrap();
+        assert_eq!(
+            load(&path).unwrap(),
+            Some((Shortcut::default(), audio::Target::Default))
+        );
+        std::fs::write(&path, "17 0\ndevice:\n").unwrap();
+        assert!(load(&path).is_err());
+        std::fs::remove_file(path).unwrap();
     }
     #[test]
     fn shortcut_rejects_invalid_key_and_modifier_bits() {
