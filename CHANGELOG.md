@@ -1,3 +1,11 @@
+## 1.4.0
+
+- Select the Windows default microphone, all active microphones, or one specific capture device.
+- Persist device selection by endpoint ID; preserve existing shortcuts on upgrade.
+- Monitor all targeted microphones with event callbacks; report missing devices without fallback.
+- Mixed mute states toggle to all muted; the next press unmutes all.
+- Preserve the display-scale/tray recovery fix from 1.3.2.
+
 # Changelog
 
 ## 1.3.2
